@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+openai
+supabase
+python-dotenv
+pydantic
+ddgs
+requests
+google-api-python-client
+google-auth-httplib2
+google-auth-oauthlib
