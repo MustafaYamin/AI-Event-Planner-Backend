@@ -1,7 +1,7 @@
 import os
 from supabase import create_client, Client
 from dotenv import load_dotenv
-from models import User, Conversation, ConversationMessage
+from app.models.schemas import User, Conversation, ConversationMessage
 from typing import Optional, List
 import uuid
 
@@ -57,6 +57,29 @@ def get_user_by_id(user_id: str) -> Optional[User]:
         user_data = response.data[0]
         return User(id=user_data['id'], email=user_data['email'])
 
+    return None
+
+def create_custom_user(email: str, password_hash: str) -> User:
+    """Create a new custom user"""
+    supabase_client = get_supabase()
+    user_id = str(uuid.uuid4())
+    user_data = {
+        "id": user_id,
+        "email": email,
+        "password_hash": password_hash
+    }
+    result = supabase_client.table("users").insert(user_data).execute()
+    if result.data:
+        user_record = result.data[0]
+        return User(id=user_record['id'], email=user_record['email'])
+    raise Exception("Could not create user")
+
+def get_user_by_email(email: str) -> Optional[dict]:
+    """Get user by email, including password_hash"""
+    supabase_client = get_supabase()
+    response = supabase_client.table("users").select("*").eq("email", email).execute()
+    if response.data:
+        return response.data[0]
     return None
 
 def create_conversation(user_id: str, title: str) -> Conversation:

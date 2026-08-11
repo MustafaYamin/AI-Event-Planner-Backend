@@ -1,12 +1,17 @@
-from fastapi import FastAPI, HTTPException, Body
+from fastapi import FastAPI, HTTPException, Body, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from models import EventPlan, Conversation, ConversationMessage
-from agent import agent
-from database import get_supabase, create_conversation, add_message_to_conversation, get_conversations_by_user, get_conversation_by_id, get_messages_by_conversation, get_conversation_with_messages, update_conversation_title
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from app.models.schemas import EventPlan, Conversation, ConversationMessage, UserCredentials, TokenResponse
+from app.services.agent import agent
+from app.db.database import get_supabase, create_conversation, add_message_to_conversation, get_conversations_by_user, get_conversation_by_id, get_messages_by_conversation, get_conversation_with_messages, update_conversation_title
 import json
 from typing import List, Dict
 import re
+import os
+from datetime import datetime, timedelta
+import jwt
+import bcrypt
 
 app = FastAPI(title="AI Event Planner API")
 
@@ -23,11 +28,95 @@ app.add_middleware(
 async def root():
     return {"message": "AI Event Planner API is running"}
 
+security = HTTPBearer()
+
+SECRET_KEY = os.environ.get("JWT_SECRET", "super_secret_jwt_key_for_custom_auth_12345")
+ALGORITHM = "HS256"
+
+def create_access_token(data: dict):
+    to_encode = data.copy()
+    expire = datetime.utcnow() + timedelta(days=7)
+    to_encode.update({"exp": expire})
+    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    return encoded_jwt
+
+async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
+    token = credentials.credentials
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        user_id: str = payload.get("sub")
+        email: str = payload.get("email")
+        if user_id is None:
+            raise HTTPException(status_code=401, detail="Invalid authentication credentials")
+        return {"id": user_id, "email": email}
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Token has expired")
+    except jwt.PyJWTError:
+        raise HTTPException(status_code=401, detail="Invalid authentication credentials")
+
+@app.post("/auth/signup", response_model=TokenResponse)
+async def signup(credentials: UserCredentials):
+    print(f"DEBUG: /auth/signup called with email {credentials.email}")
+    from app.db.database import get_user_by_email, create_custom_user
+    try:
+        print("DEBUG: Checking if user exists...")
+        existing_user = get_user_by_email(credentials.email)
+        if existing_user:
+            print("DEBUG: User already exists")
+            raise HTTPException(status_code=400, detail="User already registered")
+        
+        print("DEBUG: Hashing password...")
+        salt = bcrypt.gensalt()
+        hashed_password = bcrypt.hashpw(credentials.password.encode('utf-8'), salt).decode('utf-8')
+        print("DEBUG: Creating user in database...")
+        new_user = create_custom_user(credentials.email, hashed_password)
+        
+        print("DEBUG: Creating access token...")
+        access_token = create_access_token(data={"sub": new_user.id, "email": new_user.email})
+        
+        print("DEBUG: Signup complete, returning token")
+        return TokenResponse(
+            access_token=access_token,
+            token_type="bearer",
+            user_id=new_user.id,
+            email=new_user.email
+        )
+    except Exception as e:
+        print(f"DEBUG: Exception in signup: {e}")
+        if isinstance(e, HTTPException):
+            raise e
+        raise HTTPException(status_code=400, detail=str(e))
+
+@app.post("/auth/login", response_model=TokenResponse)
+async def login(credentials: UserCredentials):
+    from app.db.database import get_user_by_email
+    try:
+        user_data = get_user_by_email(credentials.email)
+        if not user_data:
+            raise HTTPException(status_code=401, detail="Invalid login credentials")
+        
+        if not bcrypt.checkpw(credentials.password.encode('utf-8'), user_data.get("password_hash", "").encode('utf-8')):
+            raise HTTPException(status_code=401, detail="Invalid login credentials")
+            
+        access_token = create_access_token(data={"sub": user_data["id"], "email": user_data["email"]})
+        
+        return TokenResponse(
+            access_token=access_token,
+            token_type="bearer",
+            user_id=user_data["id"],
+            email=user_data["email"]
+        )
+    except Exception as e:
+        if isinstance(e, HTTPException):
+            raise e
+        raise HTTPException(status_code=401, detail=str(e))
+
 @app.post("/chat")
 async def chat_endpoint(
     history: List[Dict[str, str]] = Body(...),
     conversation_id: str = Body(default=None),
-    user_id: str = Body(default=None)
+    user_id: str = Body(default=None),
+    current_user = Depends(get_current_user)
 ):
     """
     Conversational endpoint.
@@ -35,7 +124,7 @@ async def chat_endpoint(
     Streams status updates and final response.
     Optionally accepts conversation_id to continue a conversation, or user_id to start a new one.
     """
-    from database import create_conversation, get_conversation_by_id
+    from app.db.database import create_conversation, get_conversation_by_id
 
     # Determine if we're continuing an existing conversation or starting a new one
     actual_conversation_id = conversation_id
@@ -95,7 +184,8 @@ async def chat_endpoint(
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 @app.post("/events")
-async def save_event(event: EventPlan):
+async def save_event(event: EventPlan, current_user = Depends(get_current_user)):
+    from app.db.database import get_supabase
     supabase = get_supabase()
 
     # Exclude 'id' and 'created_at' if they are None so DB generates them
@@ -104,13 +194,14 @@ async def save_event(event: EventPlan):
     return result.data
 
 @app.get("/events")
-async def get_events(user_id: str):
+async def get_events(user_id: str, current_user = Depends(get_current_user)):
+    from app.db.database import get_supabase
     supabase = get_supabase()
     data, count = supabase.table("events").select("*").eq("user_id", user_id).execute()
     return data
 
 @app.post("/conversations")
-async def create_conversation_endpoint(user_id: str = Body(...), title: str = Body(...)):
+async def create_conversation_endpoint(user_id: str = Body(...), title: str = Body(...), current_user = Depends(get_current_user)):
     try:
         conversation = create_conversation(user_id, title)
         return conversation
@@ -118,7 +209,7 @@ async def create_conversation_endpoint(user_id: str = Body(...), title: str = Bo
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/conversations/{user_id}")
-async def get_conversations(user_id: str):
+async def get_conversations(user_id: str, current_user = Depends(get_current_user)):
     try:
         conversations = get_conversations_by_user(user_id)
         return conversations
@@ -126,9 +217,9 @@ async def get_conversations(user_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/conversations/detail/{conversation_id}")
-async def get_conversation(conversation_id: str):
+async def get_conversation(conversation_id: str, current_user = Depends(get_current_user)):
     try:
-        from database import get_conversation_by_id, get_messages_by_conversation
+        from app.db.database import get_conversation_by_id, get_messages_by_conversation
 
         # Get the conversation details
         conversation = get_conversation_by_id(conversation_id)
@@ -147,25 +238,30 @@ async def get_conversation(conversation_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/conversations/{conversation_id}/messages")
-async def add_message(conversation_id: str, role: str = Body(...), content: str = Body(...)):
+async def add_message(conversation_id: str, role: str = Body(...), content: str = Body(...), current_user = Depends(get_current_user)):
     try:
         message = add_message_to_conversation(conversation_id, role, content)
         return message
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+from pydantic import BaseModel
+
+class TitleUpdate(BaseModel):
+    title: str
+
 @app.put("/conversations/{conversation_id}/title")
-async def update_title(conversation_id: str, title: str = Body(...)):
+async def update_title(conversation_id: str, request: TitleUpdate, current_user = Depends(get_current_user)):
     try:
-        conversation = update_conversation_title(conversation_id, title)
+        conversation = update_conversation_title(conversation_id, request.title)
         return conversation
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/users/{user_id}")
-async def get_user(user_id: str):
+async def get_user(user_id: str, current_user = Depends(get_current_user)):
     try:
-        from database import get_user_by_id
+        from app.db.database import get_user_by_id
         user = get_user_by_id(user_id)
         if user:
             return user

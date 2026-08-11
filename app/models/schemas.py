@@ -7,6 +7,9 @@ class User(BaseModel):
     email: str
     created_at: Optional[datetime] = None
 
+class UserInDB(User):
+    password_hash: str
+
 class ItineraryItem(BaseModel):
     time: str
     activity: str
@@ -42,3 +45,13 @@ class ConversationMessage(BaseModel):
 
 class ConversationWithMessages(Conversation):
     messages: List[ConversationMessage]
+
+class UserCredentials(BaseModel):
+    email: str
+    password: str
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str
+    user_id: str
+    email: str
